@@ -9,6 +9,7 @@ Latest locally developed Cinema 4D plugin sources, imported on 2026-10-27.
 - Shift90Rotate (90° Rotate, including World/Object coordinate mode)
 - smartBoolean 1.0.21
 - SmartSmooth 1.1.0 (Phong-driven subdivision and connected crease bevel)
+- SplineExtrude 1.0.2 (one-shot spline-segment extrude with a Move-style manipulator)
 - SplineTensor 0.10.0 (experimental XOR masking)
 - SVGLoader (Windows vector edition, bundled runtime dependencies included)
 
@@ -19,6 +20,7 @@ Sources were recovered from the C4D plugins development project and compared wit
 Run host-independent tests with Python 3.11:
 
     python -m unittest discover -s tests -p "test_*.py"
+    python -m unittest discover -s SplineExtrude/tests -p "test_*.py"
     python -m unittest discover -s SplineTensor/tests -p "test_*.py"
     python -m unittest discover -s SmartSmooth/tests -p "test_*.py"
 

@@ -1,0 +1,5 @@
+STRINGTABLE
+{
+	IDS_PLUGIN_NAME			"Spline Extrude";
+	IDS_PLUGIN_HELP			"Select two neighbouring points of an editable spline, then drag the manipulator to extrude that segment.";
+}
