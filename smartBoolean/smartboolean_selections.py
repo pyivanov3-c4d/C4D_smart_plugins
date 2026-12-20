@@ -4,22 +4,72 @@ import smartboolean_cleanup as g
 import smartboolean_retopology as r
 from smartboolean_spatial import BoxIndex, bounds
 
-def polygons(points, faces, new_points, new_faces, selected, tolerance):
+def point_in_polygon(x, y, ring, tolerance):
+    inside = False
+    count = len(ring)
+    for i in range(count):
+        x1, y1 = ring[i]
+        x2, y2 = ring[(i + 1) % count]
+        dx, dy = x2 - x1, y2 - y1
+        length2 = dx * dx + dy * dy
+        if length2 > 0:
+            t = max(0., min(1., ((x - x1) * dx + (y - y1) * dy) / length2))
+            px, py = x1 + t * dx, y1 + t * dy
+            if (x - px) ** 2 + (y - py) ** 2 <= tolerance * tolerance:
+                return True
+        if (y1 > y) != (y2 > y):
+            xint = x1 + (y - y1) * (x2 - x1) / (y2 - y1)
+            if x < xint:
+                inside = not inside
+    return inside
+
+
+def polygons(points, faces, new_points, new_faces, selected, tolerance,
+             resolve_mixed=False):
     def key(p): return tuple(round(v/tolerance) for v in p)
     def plane(p,f):
         n=r.normal(p,f)
         return tuple(round(v,6) for v in n)+(round(g.dot(n,p[f[0]]),6),)
     exact={tuple(sorted(key(points[v]) for v in f)):i for i,f in enumerate(faces)}
-    groups=defaultdict(set)
-    for i,f in enumerate(faces):groups[plane(points,f)].add(i in selected)
+    groups=defaultdict(list)
+    for i,f in enumerate(faces):groups[plane(points,f)].append(i)
+    def axes(pts,f):
+        n=r.normal(pts,f)
+        axis=max(range(3),key=lambda k:abs(n[k]))
+        return [k for k in range(3) if k!=axis]
+    def contains(old_index, centroid):
+        old_face=faces[old_index]
+        ring_axes=axes(points,old_face)
+        ring=[(points[v][ring_axes[0]],points[v][ring_axes[1]]) for v in old_face]
+        return point_in_polygon(centroid[ring_axes[0]],centroid[ring_axes[1]],
+                                ring,tolerance)
     result=[]
     for i,f in enumerate(new_faces):
         old=exact.get(tuple(sorted(key(new_points[v]) for v in f)))
         if old is not None: member=old in selected
         else:
-            states=groups.get(plane(new_points,f),{False})
-            if len(states)>1:raise ValueError('Rebuild crosses a polygon selection boundary')
-            member=next(iter(states))
+            members=groups.get(plane(new_points,f),[])
+            states={index in selected for index in members}
+            if not states:
+                member=False
+            elif len(states)==1:
+                member=next(iter(states))
+            elif resolve_mixed:
+                centroid=tuple(sum(new_points[v][k] for v in f)/len(f)
+                               for k in range(3))
+                containing={index in selected for index in members
+                            if contains(index,centroid)}
+                if len(containing)==1:
+                    member=next(iter(containing))
+                elif containing:
+                    # Ambiguous coplanar patch: keep the transfer non-fatal;
+                    # only the internal bevel selection uses this relaxed mode.
+                    member=sum(containing)*2>len(containing)
+                else:
+                    chosen=sum(1 for index in members if index in selected)
+                    member=chosen*2>len(members)
+            else:
+                raise ValueError('Rebuild crosses a polygon selection boundary')
         if member:result.append(i)
     return result
 

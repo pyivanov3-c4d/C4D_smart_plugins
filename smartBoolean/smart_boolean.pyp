@@ -1,4 +1,4 @@
-"""smartBoolean 1.0.21 — local bevel collision limits."""
+"""smartBoolean 1.0.25 — preserved materials and bevel material."""
 import math
 import os
 import sys
@@ -10,8 +10,11 @@ PLUGIN_ID = 1069992  # Local installation ID; obtain an official ID before distr
 MODE, WIDTH, SUBDIVISION, ROUNDNESS = 1000, 1001, 1002, 1003
 POINTS_REMOVE = 1004
 CONVERT_HIDE = 1005
+BEVEL_MATERIAL = 1006
 BOOLEAN_ID = 1060679
 SEAM = 'smartBoolean intersections'
+BEVEL_SELECTION = 'smartBoolean bevel'
+ORIGINAL_SELECTION = 'smartBoolean original'
 STATUS = 1099001
 ROOT = os.path.dirname(__file__)
 if ROOT not in sys.path:
@@ -73,6 +76,235 @@ def polygons(root):
     yield from visit(root.GetDown(), matrix)
 
 
+def unique_selection_name(mesh, base, used=None):
+    if used is None:
+        used = {tag.GetName() for tag in mesh.GetTags()}
+    name, index = base, 1
+    while name in used:
+        index += 1
+        name = '%s %d' % (base, index)
+    return name
+
+
+def select_polygons(mesh, indices, base, used=None):
+    if used is None:
+        used = {tag.GetName() for tag in mesh.GetTags()}
+    name = unique_selection_name(mesh, base, used)
+    used.add(name)
+    tag = c4d.BaseTag(c4d.Tpolygonselection)
+    tag.SetName(name)
+    selection = tag.GetBaseSelect()
+    for index in indices:
+        selection.Select(index)
+    mesh.InsertTag(tag)
+    return name
+
+
+def selection_tag(mesh, name):
+    for tag in mesh.GetTags():
+        if tag.CheckType(c4d.Tpolygonselection) and tag.GetName() == name:
+            return tag
+    return None
+
+
+def first_material(root):
+    """First material of the first polygon submesh; None when it has none."""
+    for node, _ in polygons(root):
+        for tag in node.GetTags():
+            if tag.CheckType(c4d.Ttexture):
+                material = tag.GetMaterial()
+                if material is not None:
+                    return material
+        return None
+    return None
+
+
+def prepare_materials(root, doc, extra=()):
+    """Clone referenced materials into the temporary document and relink tags.
+
+    Native Boolean/bevel evaluate material tags against their document. Without
+    the materials present in that temporary document, the evaluated tags lose
+    their material links. Returns (temporary, original) pairs for restoration.
+    """
+    pairs = []
+    by_source = {}
+
+    def clone(source):
+        if source is None:
+            return None
+        if source not in by_source:
+            temporary = source.GetClone()
+            if temporary is None:
+                return None
+            doc.InsertMaterial(temporary)
+            by_source[source] = temporary
+            pairs.append((temporary, source))
+        return by_source[source]
+
+    if root is not None:
+        for node in object_tree(root):
+            for tag in node.GetTags():
+                if tag.CheckType(c4d.Ttexture):
+                    temporary = clone(tag.GetMaterial())
+                    if temporary is not None:
+                        tag.SetMaterial(temporary)
+    for source in extra:
+        clone(source)
+    return pairs
+
+
+def restore_materials(root, pairs):
+    if not pairs or root is None:
+        return
+    originals = {temporary: source for temporary, source in pairs}
+    for node in object_tree(root):
+        for tag in node.GetTags():
+            if not tag.CheckType(c4d.Ttexture):
+                continue
+            material = tag.GetMaterial()
+            if material is None:
+                continue
+            source = originals.get(material)
+            if source is not None:
+                tag.SetMaterial(source)
+
+
+def temporary_material(pairs, source):
+    if source is None:
+        return None
+    for temporary, original in pairs:
+        if original == source:
+            return temporary
+    return None
+
+
+def isolate_submesh_materials(mesh, used):
+    """Keep each joined submesh's material tags restricted to its own polygons."""
+    names = {}
+    for tag in mesh.GetTags():
+        if not tag.CheckType(c4d.Tpolygonselection):
+            continue
+        old = tag.GetName()
+        if not old:
+            continue
+        if old not in names:
+            names[old] = unique_selection_name(mesh, old, used)
+            used.add(names[old])
+        tag.SetName(names[old])
+    if names:
+        for tag in mesh.GetTags():
+            if not tag.CheckType(c4d.Ttexture):
+                continue
+            restriction = tag[c4d.TEXTURETAG_RESTRICTION]
+            if restriction in names:
+                tag[c4d.TEXTURETAG_RESTRICTION] = names[restriction]
+    unrestricted = [tag for tag in mesh.GetTags()
+                    if tag.CheckType(c4d.Ttexture)
+                    and not tag[c4d.TEXTURETAG_RESTRICTION]]
+    if unrestricted:
+        name = select_polygons(mesh, range(mesh.GetPolygonCount()),
+                               'smartBoolean material', used)
+        for tag in unrestricted:
+            tag[c4d.TEXTURETAG_RESTRICTION] = name
+
+
+def bevel_face_selection(mesh, original_name):
+    original_tag = selection_tag(mesh, original_name)
+    if original_tag is None:
+        return None
+    selected = original_tag.GetBaseSelect()
+    new_faces = [i for i in range(mesh.GetPolygonCount())
+                 if not selected.IsSelected(i)]
+    original_tag.Remove()
+    if not new_faces:
+        return None
+    return select_polygons(mesh, new_faces, BEVEL_SELECTION)
+
+
+def apply_bevel_material(mesh, bevel_name, material, template=None):
+    if material is None or bevel_name is None:
+        return
+    bevel_tag = selection_tag(mesh, bevel_name)
+    if bevel_tag is None:
+        return
+    selected = bevel_tag.GetBaseSelect()
+    count = mesh.GetPolygonCount()
+    # A material without restriction covers new faces too. Restrict those
+    # tags to the source polygons so the bevel material is unambiguous.
+    unrestricted = [tag for tag in mesh.GetTags()
+                    if tag.CheckType(c4d.Ttexture)
+                    and not tag[c4d.TEXTURETAG_RESTRICTION]]
+    if unrestricted:
+        originals = [i for i in range(count) if not selected.IsSelected(i)]
+        if originals:
+            original_name = select_polygons(mesh, originals, ORIGINAL_SELECTION)
+            for tag in unrestricted:
+                tag[c4d.TEXTURETAG_RESTRICTION] = original_name
+    if template is not None:
+        tag = template.GetClone()
+    else:
+        tag = c4d.TextureTag()
+        # Polygon material tags normally use the existing UVW coordinates;
+        # a fresh API tag defaults to spherical projection.
+        tag[c4d.TEXTURETAG_PROJECTION] = c4d.TEXTURETAG_PROJECTION_UVW
+    tag.SetName(material.GetName())
+    tag.SetMaterial(material)
+    tag[c4d.TEXTURETAG_RESTRICTION] = bevel_name
+    mesh.InsertTag(tag)
+
+
+def covered_polygons(mesh):
+    covered = set()
+    count = mesh.GetPolygonCount()
+    for tag in mesh.GetTags():
+        if not tag.CheckType(c4d.Ttexture) or tag.GetMaterial() is None:
+            continue
+        restriction = tag[c4d.TEXTURETAG_RESTRICTION]
+        if not restriction:
+            covered.update(range(count))
+            continue
+        selection = selection_tag(mesh, restriction)
+        if selection is None:
+            continue
+        base_select = selection.GetBaseSelect()
+        covered.update(i for i in range(count) if base_select.IsSelected(i))
+    return covered
+
+
+def material_levels(generator):
+    """Texture tags inherited by the generator, nearest level first."""
+    levels = []
+    node = generator
+    while node is not None:
+        tags = [tag for tag in node.GetTags()
+                if tag.CheckType(c4d.Ttexture) and tag.GetMaterial() is not None]
+        if tags:
+            levels.append(tags)
+        node = node.GetUp()
+    return levels
+
+
+def apply_generator_materials(mesh, generator):
+    """Fill faces no other material covers with inherited generator/parent tags."""
+    for level_tags in material_levels(generator):
+        count = mesh.GetPolygonCount()
+        covered = covered_polygons(mesh)
+        uncovered = [i for i in range(count) if i not in covered]
+        if not uncovered:
+            break
+        selection_name = None
+        if len(uncovered) != count:
+            selection_name = select_polygons(mesh, uncovered,
+                                             'smartBoolean generator material')
+        last = mesh.GetLastTag()
+        for source in level_tags:
+            tag = source.GetClone()
+            if not tag[c4d.TEXTURETAG_RESTRICTION] and selection_name is not None:
+                tag[c4d.TEXTURETAG_RESTRICTION] = selection_name
+            mesh.InsertTag(tag, pred=last)
+            last = tag
+
+
 def one_mesh(doc, roots):
     leaves = []
     for root in roots:
@@ -86,8 +318,18 @@ def one_mesh(doc, roots):
     if len(leaves) == 1:
         mesh = leaves[0]
     else:
+        used = set()
+        for leaf in leaves:
+            isolate_submesh_materials(leaf, used)
+        # MCOMMAND_JOIN only joins the children of the object passed in list;
+        # passing sibling objects directly returns just the first one.
+        parent = c4d.BaseObject(c4d.Onull)
+        doc.InsertObject(parent)
+        for leaf in leaves:
+            leaf.Remove()
+            leaf.InsertUnderLast(parent)
         joined = utils.SendModelingCommand(command=c4d.MCOMMAND_JOIN,
-            list=leaves, doc=doc, mode=c4d.MODELINGCOMMANDMODE_ALL,
+            list=[parent], doc=doc, mode=c4d.MODELINGCOMMANDMODE_ALL,
             bc=c4d.BaseContainer())
         if not isinstance(joined, list) or len(joined) != 1:
             raise RuntimeError('Could not combine Boolean result into one mesh.')
@@ -224,7 +466,7 @@ def topology_tags_supported(mesh):
                for tag in mesh.GetTags())
 
 
-def array_mesh(doc, source, points, faces):
+def array_mesh(doc, source, points, faces, relaxed_selections=()):
     source_points,source_faces=mesh_arrays(source)
     textured=any(t.CheckType(c4d.Ttexture) for t in source.GetTags())
     uv_tags=[]
@@ -239,9 +481,16 @@ def array_mesh(doc, source, points, faces):
         transfer=selection_transfer.edges if kind==c4d.Tedgeselection else selection_transfer.polygons
         job=progress_ui.current()
         if job:job.stage('Preserving Extrude selections')
-        cache_key=(kind,frozenset(selected))
+        relaxed = (kind==c4d.Tpolygonselection
+                   and tag.GetName() in relaxed_selections)
+        cache_key=(kind,frozenset(selected),relaxed)
         if cache_key not in selection_cache:
-            selection_cache[cache_key]=transfer(source_points,source_faces,points,faces,selected,max(1e-8,source.GetRad().GetLength()*1e-9)) if selected else []
+            if not selected:
+                selection_cache[cache_key]=[]
+            elif relaxed:
+                selection_cache[cache_key]=transfer(source_points,source_faces,points,faces,selected,max(1e-8,source.GetRad().GetLength()*1e-9),resolve_mixed=True)
+            else:
+                selection_cache[cache_key]=transfer(source_points,source_faces,points,faces,selected,max(1e-8,source.GetRad().GetLength()*1e-9))
         mapped=selection_cache[cache_key]
         clone=tag.GetClone();clone.GetBaseSelect().DeselectAll()
         for i in mapped:clone.GetBaseSelect().Select(i)
@@ -287,7 +536,7 @@ def array_mesh(doc, source, points, faces):
 def prepare_bevel(doc, mesh, width):
     def fallback(reason):
         result=prepare_bevel_legacy(doc,mesh,width)
-        result[STATUS]='1.0.21 / legacy: '+reason
+        result[STATUS]='1.0.25 / legacy: '+reason
         return result
     if not topology_tags_supported(mesh):
         print('smartBoolean: attribute-bearing input uses conservative native cleanup.')
@@ -313,11 +562,11 @@ def prepare_bevel(doc, mesh, width):
     restore_seam(candidate,spans,tolerance)
     if not sound_mesh(candidate,sound_mesh(mesh,True)) or not selected_keys(candidate):
         candidate.Remove(); return fallback('post-Melt topology or seam validation failed')
-    candidate[STATUS]='1.0.21 / rebuilt seam: %d edges'%len(selected_keys(candidate))
+    candidate[STATUS]='1.0.25 / rebuilt seam: %d edges'%len(selected_keys(candidate))
     return candidate
 
 
-def finish_bevel(doc, mesh, require_closed=False):
+def finish_bevel(doc, mesh, require_closed=False, relaxed_selections=()):
     if not topology_tags_supported(mesh): return mesh
     groups={}
     if mesh.GetNgonCount():
@@ -331,7 +580,7 @@ def finish_bevel(doc, mesh, require_closed=False):
     except ValueError as error:
         mesh[STATUS]=str(mesh[STATUS])+' / collapsed transition repair rejected: '+str(error)
         return mesh
-    try: result=array_mesh(doc,mesh,points,rebuilt)
+    try: result=array_mesh(doc,mesh,points,rebuilt,relaxed_selections)
     except ValueError as error:
         print('smartBoolean: preserving native UV transition:',error)
         mesh[STATUS]=str(mesh[STATUS])+' / transition UV fallback: '+str(error)
@@ -386,7 +635,8 @@ def weld_bevel_contacts(doc, mesh, first, second, setup):
     return candidate
 
 
-def bevel(doc, mesh, width, strips, roundness, points_remove=False):
+def bevel(doc, mesh, width, strips, roundness, points_remove=False,
+          bevel_material=None, bevel_template=None):
     job=progress_ui.current()
     if width <= 0 or not seam_selection(mesh):
         return mesh
@@ -408,7 +658,7 @@ def bevel(doc, mesh, width, strips, roundness, points_remove=False):
             mesh=mesh.GetClone();doc.InsertObject(mesh)
             mesh.SetAllPoints([c4d.Vector(*p) for p in side_limits.transform(points,limiter)])
             mesh.Message(c4d.MSG_UPDATE)
-        mesh[STATUS]='1.0.21 / Points Remove off / independent extrusion limit' if limiter else '1.0.21 / Points Remove off'
+        mesh[STATUS]='1.0.25 / Points Remove off / independent extrusion limit' if limiter else '1.0.25 / Points Remove off'
         source_points,source_faces=mesh_arrays(mesh)
         collision_setup=collision.plan(source_points,source_faces,keys,width,tolerance,
                                        progress=job.count if job else None)
@@ -438,7 +688,12 @@ def bevel(doc, mesh, width, strips, roundness, points_remove=False):
     bc[c4d.MDATA_BEVEL_SELECTION_PHONG_BREAK] = False
     bc[c4d.MDATA_BEVEL_SELECTION_PHONG_BREAK_M] = False
     if job:job.stage('Calculating native bevel')
+    original_name = (select_polygons(candidate, range(candidate.GetPolygonCount()),
+                                     ORIGINAL_SELECTION)
+                     if bevel_material is not None else None)
     success = chamfer_command(doc, candidate, bc)
+    bevel_name = (bevel_face_selection(candidate, original_name)
+                  if success is not False and original_name is not None else None)
     if success is not False and collision_setup:
         second=mesh.GetClone();doc.InsertObject(second)
         for tag in second.GetTags():
@@ -465,17 +720,26 @@ def bevel(doc, mesh, width, strips, roundness, points_remove=False):
             for tag in candidate.GetTags():
                 if tag.CheckType(c4d.Tnormal):tag.Remove()
             bc[c4d.MDATA_BEVEL_RADIUS]=width
+            original_name = (select_polygons(candidate, range(candidate.GetPolygonCount()),
+                                             ORIGINAL_SELECTION)
+                             if bevel_material is not None else None)
             if job:job.stage('Calculating native bevel fallback')
             success=chamfer_command(doc,candidate,bc)
+            bevel_name = (bevel_face_selection(candidate, original_name)
+                          if success is not False and original_name is not None else None)
             candidate[STATUS]=str(mesh[STATUS])+' / local collision mapping unavailable'
     if success is not False:
         if job:job.stage('Finishing bevel topology')
-        result=finish_bevel(doc,candidate,closed) if points_remove else candidate
+        result=(finish_bevel(doc,candidate,closed,(bevel_name,) if bevel_name else ())
+                if points_remove else candidate)
         if sound_mesh(result,closed):
             if limiter:
                 points,_=mesh_arrays(result)
                 result.SetAllPoints([c4d.Vector(*p) for p in side_limits.transform(points,limiter,True)])
                 result.Message(c4d.MSG_UPDATE)
+            if bevel_name is not None and bevel_material is not None:
+                apply_bevel_material(result, bevel_name, bevel_material,
+                                     bevel_template)
             result[STATUS]=str(result[STATUS])+' / requested width: %g / flat side: %g'%(requested_width,width)
             return result
     candidate.Remove()
@@ -551,6 +815,7 @@ class SmartBoolean(plugins.ObjectData):
     def Init(self, op, isCloneInit=False):
         for kind, field in ((int, MODE), (float, WIDTH), (int, SUBDIVISION), (float, ROUNDNESS), (bool, POINTS_REMOVE)):
             self.InitAttr(op, kind, [field])
+        self.InitAttr(op, c4d.BaseMaterial, [BEVEL_MATERIAL])
         if not isCloneInit:
             op[MODE], op[WIDTH], op[SUBDIVISION], op[ROUNDNESS] = 1, 0.0, 3, 1.0
             op[POINTS_REMOVE] = False
@@ -577,6 +842,14 @@ class SmartBoolean(plugins.ObjectData):
             clone = hierarchy['clone']
             if clone is None:
                 return c4d.PolygonObject(0, 0)
+            job.stage('Preserving materials')
+            linked = op[BEVEL_MATERIAL]
+            if not isinstance(linked, c4d.BaseMaterial):
+                linked = None
+            source_material = linked if linked is not None else first_material(clone)
+            pairs = prepare_materials(clone, temp,
+                                      [source_material] if source_material is not None else [])
+            bevel_material = temporary_material(pairs, source_material)
             # allchildren=True supplies a container for the cloned input chain.
             # With one input, flatten the entire returned subtree either way.
             if op.GetDown().GetNext() is None:
@@ -617,10 +890,18 @@ class SmartBoolean(plugins.ObjectData):
             if spans:
                 restore_seam(mesh, spans, tolerance)
             if op.GetDown().GetNext() is not None:
+                levels = material_levels(op)
+                bevel_template = levels[0][0].GetClone() if levels else None
+                if bevel_template is None:
+                    for tag in mesh.GetTags():
+                        if tag.CheckType(c4d.Ttexture) and tag.GetMaterial() is not None:
+                            bevel_template = tag.GetClone()
+                            break
                 mesh = bevel(temp, mesh, max(0.0, float(op[WIDTH])),
                              max(1, min(128, int(op[SUBDIVISION]))),
                              max(-1.0, min(1.0, float(op[ROUNDNESS]))),
-                             bool(op[POINTS_REMOVE]))
+                             bool(op[POINTS_REMOVE]), bevel_material,
+                             bevel_template)
             job.stage('Finalizing mesh')
             mesh.GetEdgeS().DeselectAll()
             mesh.GetPolygonS().DeselectAll()
@@ -630,6 +911,8 @@ class SmartBoolean(plugins.ObjectData):
                 mesh.MakeTag(c4d.Tphong)
             mesh.SetPhong(True, True, math.radians(40.0))
             mesh.Remove()
+            restore_materials(mesh, pairs)
+            apply_generator_materials(mesh, op)
             mesh.Message(c4d.MSG_UPDATE)
             return mesh
         except progress_ui.Cancelled:
@@ -654,9 +937,4 @@ if __name__ == '__main__':
     if not plugins.RegisterObjectPlugin(PLUGIN_ID, 'smartBoolean', SmartBoolean,
             'Osmartboolean', c4d.OBJECT_GENERATOR | c4d.OBJECT_INPUT, icon):
         raise RuntimeError('smartBoolean registration failed: local plugin ID collision.')
-
-
-
-
-
 

@@ -11,4 +11,8 @@ CONTAINER Osmartboolean
         BOOL SB_POINTS_REMOVE { }
         BUTTON SB_CONVERT_HIDE { }
     }
+    GROUP SB_GROUP_MATERIALS
+    {
+        LINK SB_BEVEL_MATERIAL { ACCEPT { Mbase; } }
+    }
 }

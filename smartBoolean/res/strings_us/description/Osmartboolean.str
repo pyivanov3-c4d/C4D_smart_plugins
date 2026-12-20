@@ -10,4 +10,6 @@ STRINGTABLE Osmartboolean
     SB_ROUNDNESS "Roundness";
     SB_POINTS_REMOVE "Points Remove";
     SB_CONVERT_HIDE "Convert and hide";
+    SB_GROUP_MATERIALS "Materials";
+    SB_BEVEL_MATERIAL "Bevel Material";
 }

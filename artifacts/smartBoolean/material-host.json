@@ -1,0 +1,34 @@
+{
+  "passed": true,
+  "same_material_points_remove_status": "1.0.25 / legacy: unsupported attribute tag / requested width: 5 / flat side: 5",
+  "untextured_points_remove_status": "1.0.25 / legacy: No source UV plane / explicit transitions / requested width: 5 / flat side: 5",
+  "uv_parity_cases": [
+    "cubes/none/PR=False",
+    "cubes/none/PR=True",
+    "cubes/center/PR=False",
+    "cubes/center/PR=True",
+    "cubes/children/PR=False",
+    "cubes/children/PR=True",
+    "cylext/center/PR=True",
+    "cylext/children/PR=True"
+  ],
+  "cases": [
+    "default bevel material",
+    "explicit bevel material",
+    "same source material with explicit bevel material",
+    "points remove rebuild",
+    "no bevel",
+    "single submesh material",
+    "first material of nested first submesh",
+    "joined submeshes preserve materials",
+    "restricted source materials",
+    "same material with points remove",
+    "untextured explicit bevel material",
+    "generator material with bevel material",
+    "generator material without bevel material",
+    "generator material fills uncovered faces",
+    "bevel material leaves geometry and UVs unchanged",
+    "upper group material with bevel material",
+    "upper group material without bevel material"
+  ]
+}

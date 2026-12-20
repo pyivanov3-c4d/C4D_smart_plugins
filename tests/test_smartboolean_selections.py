@@ -33,4 +33,21 @@ class SelectionTransferTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             s.polygons(p,[(0,1,2),(0,2,3)],p,[(0,1,2,3)],{0},1e-8)
 
+    def test_coplanar_mixed_boundary_resolved_by_containment(self):
+        p=[(0,0,0),(2,0,0),(2,2,0),(0,2,0),(4,0,0),(4,2,0)]
+        faces=[(0,1,2,3),(1,4,5,2)]
+        new=[(0,1,2),(0,2,3)]
+        with self.assertRaises(ValueError):
+            s.polygons(p,faces,p,new,{0},1e-8)
+        self.assertEqual(s.polygons(p,faces,p,new,{0},1e-8,resolve_mixed=True),[0,1])
+        self.assertEqual(s.polygons(p,faces,p,new,{1},1e-8,resolve_mixed=True),[])
+
+    def test_relaxed_mixed_patch_is_non_fatal(self):
+        p=[(0,0,0),(2,0,0),(2,2,0),(0,2,0),(4,0,0),(4,2,0)]
+        faces=[(0,1,2,3),(1,4,5,2)]
+        with self.assertRaises(ValueError):
+            s.polygons(p,faces,p,[(0,4,5,3)],{0},1e-8)
+        self.assertEqual(s.polygons(p,faces,p,[(0,4,5,3)],{0},1e-8,resolve_mixed=True),[])
+        self.assertEqual(s.polygons(p,faces,p,[(0,4,5,3)],{0,1},1e-8), [0])
+
 if __name__=='__main__':unittest.main()

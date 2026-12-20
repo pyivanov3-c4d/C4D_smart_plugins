@@ -24,6 +24,18 @@ class Mesh:
     def GetPolygonCount(self): return len(self.polys)
     def GetEdgeS(self): return self.selection
     def GetTags(self): return self.tags
+    def CheckType(self, kind): return kind==5100
+    def GetMl(self): return None
+    def InsertTag(self, tag, pred=None):
+        tag.mesh=self
+        if pred is None:
+            self.tags.insert(0,tag)
+        else:
+            self.tags.insert(self.tags.index(pred)+1,tag)
+    def GetLastTag(self):
+        return self.tags[-1] if self.tags else None
+    def GetDown(self): return None
+    def GetNext(self): return None
 
 fake=types.ModuleType('c4d')
 fake.plugins=types.SimpleNamespace(ObjectData=object)
@@ -32,9 +44,59 @@ fake.Tedgeselection=5701
 fake.Tpoint,fake.Tpolygon,fake.Tphong=5600,5604,5612
 fake.Tnormal,fake.Ttexture,fake.Tuvw=5711,5616,5671
 fake.TEXTURETAG_RESTRICTION=1001
+fake.TEXTURETAG_PROJECTION=1000
+fake.TEXTURETAG_PROJECTION_UVW=6
 fake.HIERARCHYCLONEFLAGS_ASPOLY=1
+fake.Tpolygonselection=5673
+fake.BaseMaterial=object
+fake.Opolygon=5100
 with patch.dict(sys.modules, {'c4d':fake}):
     sb=runpy.run_path(str(Path(__file__).resolve().parents[1]/'smartBoolean/smart_boolean.pyp'))
+
+class FakeTag:
+    def __init__(self, kind, name=''):
+        self.kind=kind; self.name=name; self.material=None; self.restriction=''
+        self.projection=0; self.selection=Selection(); self.mesh=None
+    def GetType(self): return self.kind
+    def CheckType(self, kind): return kind==self.kind
+    def GetName(self): return self.name
+    def SetName(self, name): self.name=name
+    def GetMaterial(self): return self.material
+    def SetMaterial(self, material): self.material=material
+    def GetBaseSelect(self): return self.selection
+    def __getitem__(self, key):
+        if key==fake.TEXTURETAG_RESTRICTION: return self.restriction
+        if key==fake.TEXTURETAG_PROJECTION: return self.projection
+        raise KeyError(key)
+    def __setitem__(self, key, value):
+        if key==fake.TEXTURETAG_RESTRICTION: self.restriction=value
+        elif key==fake.TEXTURETAG_PROJECTION: self.projection=value
+        else: raise KeyError(key)
+    def Remove(self):
+        if self.mesh is not None and self in self.mesh.tags:
+            self.mesh.tags.remove(self)
+    def GetClone(self):
+        clone=FakeTag(self.kind,self.name)
+        clone.material=self.material; clone.restriction=self.restriction
+        clone.projection=self.projection
+        return clone
+
+class FakeMaterial:
+    def __init__(self, name):
+        self.name=name; self.clone=None
+    def GetName(self): return self.name
+    def GetClone(self):
+        self.clone=FakeMaterial(self.name)
+        return self.clone
+
+class FakeDoc:
+    def __init__(self): self.materials=[]
+    def InsertMaterial(self, material): self.materials.append(material)
+
+def install_fake_tags():
+    fake.BaseTag=lambda kind: FakeTag(kind)
+    fake.TextureTag=lambda: FakeTag(fake.Ttexture)
+    fake.Tpolygonselection=5673
 
 def tetra():
     return Mesh([(0,0,0),(1,0,0),(0,1,0),(0,0,1)],
@@ -159,5 +221,180 @@ class TopologyTests(unittest.TestCase):
     def test_zero_width_bypasses_modeling(self):
         mesh=tetra()
         self.assertIs(sb['bevel'](None,mesh,0,3,1),mesh)
+
+    def test_restricted_texture_tags_force_conservative_cleanup(self):
+        mesh=tetra()
+        texture=FakeTag(fake.Ttexture,'Material'); texture.restriction='Material #0'
+        mesh.tags=[texture,FakeTag(fake.Tpolygonselection,'Material #0')]
+        self.assertFalse(sb['topology_tags_supported'](mesh))
+        texture.restriction=''
+        self.assertTrue(sb['topology_tags_supported'](mesh))
+
+    def test_first_material_uses_first_submesh(self):
+        mesh=tetra()
+        first=FakeMaterial('A'); second=FakeMaterial('B')
+        one=FakeTag(fake.Ttexture); one.material=first
+        two=FakeTag(fake.Ttexture); two.material=second
+        mesh.tags=[one,two]
+        self.assertIs(sb['first_material'](mesh),first)
+        mesh.tags=[FakeTag(fake.Tuvw)]
+        self.assertIsNone(sb['first_material'](mesh))
+
+    def test_prepare_and_restore_materials_clones_once(self):
+        one=FakeMaterial('M1'); two=FakeMaterial('M2')
+        mesh=tetra()
+        tags=[]
+        for material in (one,one,two):
+            texture=FakeTag(fake.Ttexture); texture.material=material; tags.append(texture)
+        mesh.tags=tags
+        doc=FakeDoc()
+        pairs=sb['prepare_materials'](mesh,doc)
+        self.assertEqual(len(pairs),2)
+        self.assertEqual(len(doc.materials),2)
+        self.assertIs(tags[0].GetMaterial(),tags[1].GetMaterial())
+        self.assertIsNot(tags[0].GetMaterial(),one)
+        self.assertIsNot(tags[2].GetMaterial(),two)
+        sb['restore_materials'](mesh,pairs)
+        self.assertIs(tags[0].GetMaterial(),one)
+        self.assertIs(tags[1].GetMaterial(),one)
+        self.assertIs(tags[2].GetMaterial(),two)
+
+    def test_apply_bevel_material_covers_only_new_faces(self):
+        install_fake_tags()
+        mesh=tetra()
+        red=FakeMaterial('Red'); green=FakeMaterial('Green')
+        texture=FakeTag(fake.Ttexture); texture.material=red
+        mesh.tags=[texture]
+        original=sb['select_polygons'](mesh,range(2),sb['ORIGINAL_SELECTION'])
+        bevel_name=sb['bevel_face_selection'](mesh,original)
+        self.assertIsNone(sb['selection_tag'](mesh,original))
+        sb['apply_bevel_material'](mesh,bevel_name,green)
+        self.assertEqual(texture.GetMaterial(),red)
+        self.assertIsNotNone(sb['selection_tag'](mesh,texture.restriction))
+        bevel=sb['selection_tag'](mesh,bevel_name)
+        self.assertIsNotNone(bevel)
+        selected={i for i in range(4) if bevel.GetBaseSelect().IsSelected(i)}
+        self.assertEqual(selected,{2,3})
+        added=[tag for tag in mesh.GetTags()
+               if tag.CheckType(fake.Ttexture) and tag is not texture]
+        self.assertEqual(len(added),1)
+        self.assertIs(added[0].GetMaterial(),green)
+        self.assertEqual(added[0].restriction,bevel_name)
+
+    def test_bevel_material_skips_empty_new_face_set(self):
+        install_fake_tags()
+        mesh=tetra()
+        red=FakeMaterial('Red'); green=FakeMaterial('Green')
+        texture=FakeTag(fake.Ttexture); texture.material=red
+        mesh.tags=[texture]
+        original=sb['select_polygons'](mesh,range(4),sb['ORIGINAL_SELECTION'])
+        bevel_name=sb['bevel_face_selection'](mesh,original)
+        self.assertIsNone(bevel_name)
+        sb['apply_bevel_material'](mesh,bevel_name,green)
+        self.assertIsNone(sb['selection_tag'](mesh,original))
+        self.assertEqual([tag for tag in mesh.GetTags()
+                          if tag.CheckType(fake.Ttexture)],[texture])
+
+    def test_submesh_material_isolation_keeps_names_unique(self):
+        install_fake_tags()
+        red=FakeMaterial('Red')
+        mesh=tetra()
+        texture=FakeTag(fake.Ttexture); texture.material=red
+        mesh.tags=[texture]
+        used=set()
+        sb['isolate_submesh_materials'](mesh,used)
+        self.assertEqual(texture.restriction,'smartBoolean material')
+        selection=sb['selection_tag'](mesh,texture.restriction)
+        self.assertEqual({i for i in range(4)
+                          if selection.GetBaseSelect().IsSelected(i)},set(range(4)))
+        second=tetra()
+        reused=FakeTag(fake.Tpolygonselection,'smartBoolean material')
+        other=FakeTag(fake.Ttexture); other.material=red
+        other.restriction='smartBoolean material'
+        second.tags=[other,reused]
+        sb['isolate_submesh_materials'](second,used)
+        self.assertNotEqual(reused.GetName(),'smartBoolean material')
+        self.assertEqual(other.restriction,reused.GetName())
+
+    def test_generator_material_covers_only_uncovered_polygons(self):
+        install_fake_tags()
+        mesh=tetra()
+        green=FakeMaterial('Green'); blue=FakeMaterial('Blue')
+        child=sb['select_polygons'](mesh,range(2),'child cover')
+        child_tag=FakeTag(fake.Ttexture); child_tag.material=green
+        child_tag.restriction=child
+        mesh.tags.append(child_tag)
+        generator_tag=FakeTag(fake.Ttexture); generator_tag.material=blue
+        generator=types.SimpleNamespace(GetTags=lambda:[generator_tag],GetUp=lambda:None)
+        sb['apply_generator_materials'](mesh,generator)
+        tags=[tag for tag in mesh.GetTags() if tag.CheckType(fake.Ttexture)]
+        self.assertEqual(len(tags),2)
+        added=[tag for tag in tags if tag is not child_tag][0]
+        self.assertIsNot(added,generator_tag)
+        self.assertIs(added.GetMaterial(),blue)
+        self.assertIs(added.mesh,mesh)
+        allowed=sb['selection_tag'](mesh,added.restriction)
+        self.assertIsNotNone(allowed)
+        self.assertEqual({i for i in range(4)
+                          if allowed.GetBaseSelect().IsSelected(i)},{2,3})
+        self.assertEqual(sb['covered_polygons'](mesh),{0,1,2,3})
+
+    def test_generator_material_stays_unrestricted_when_all_faces_are_open(self):
+        install_fake_tags()
+        mesh=tetra()
+        blue=FakeMaterial('Blue')
+        generator_tag=FakeTag(fake.Ttexture); generator_tag.material=blue
+        generator=types.SimpleNamespace(GetTags=lambda:[generator_tag],GetUp=lambda:None)
+        sb['apply_generator_materials'](mesh,generator)
+        tags=[tag for tag in mesh.GetTags() if tag.CheckType(fake.Ttexture)]
+        self.assertEqual(len(tags),1)
+        self.assertEqual(tags[0].restriction,'')
+        self.assertIs(tags[0].GetMaterial(),blue)
+
+    def test_bevel_material_copies_mapping_settings_from_template(self):
+        install_fake_tags()
+        mesh=tetra()
+        green=FakeMaterial('Green')
+        template=FakeTag(fake.Ttexture); template.projection=6
+        original=sb['select_polygons'](mesh,range(2),sb['ORIGINAL_SELECTION'])
+        bevel_name=sb['bevel_face_selection'](mesh,original)
+        sb['apply_bevel_material'](mesh,bevel_name,green,template)
+        added=[tag for tag in mesh.GetTags()
+               if tag.CheckType(fake.Ttexture)][0]
+        self.assertEqual(added.projection,6)
+        self.assertEqual(added.restriction,bevel_name)
+        self.assertIs(added.GetMaterial(),green)
+        self.assertIsNot(added,template)
+
+    def test_bevel_material_default_projection_uses_uvw(self):
+        install_fake_tags()
+        mesh=tetra()
+        green=FakeMaterial('Green')
+        original=sb['select_polygons'](mesh,range(2),sb['ORIGINAL_SELECTION'])
+        bevel_name=sb['bevel_face_selection'](mesh,original)
+        sb['apply_bevel_material'](mesh,bevel_name,green)
+        added=[tag for tag in mesh.GetTags()
+               if tag.CheckType(fake.Ttexture)][0]
+        self.assertEqual(added.projection,fake.TEXTURETAG_PROJECTION_UVW)
+
+    def test_ancestor_material_fills_uncovered_faces(self):
+        install_fake_tags()
+        mesh=tetra()
+        green=FakeMaterial('Green'); blue=FakeMaterial('Blue')
+        child=sb['select_polygons'](mesh,range(2),'child cover')
+        child_tag=FakeTag(fake.Ttexture); child_tag.material=green
+        child_tag.restriction=child
+        mesh.tags.append(child_tag)
+        ancestor_tag=FakeTag(fake.Ttexture); ancestor_tag.material=blue
+        ancestor=types.SimpleNamespace(GetTags=lambda:[ancestor_tag],GetUp=lambda:None)
+        generator=types.SimpleNamespace(GetTags=lambda:[],GetUp=lambda:ancestor)
+        sb['apply_generator_materials'](mesh,generator)
+        tags=[tag for tag in mesh.GetTags() if tag.CheckType(fake.Ttexture)]
+        self.assertEqual(len(tags),2)
+        added=[tag for tag in tags if tag is not child_tag][0]
+        self.assertIs(added.GetMaterial(),blue)
+        allowed=sb['selection_tag'](mesh,added.restriction)
+        self.assertEqual({i for i in range(4)
+                          if allowed.GetBaseSelect().IsSelected(i)},{2,3})
 
 if __name__=='__main__': unittest.main()
