@@ -2,6 +2,7 @@
 
 Latest locally developed Cinema 4D plugin sources, imported on 2026-10-27.
 
+- AssetCollect 1.0.0 (silent project-wide asset collection into `tex`, local links, modal statistics)
 - ChamferPro
 - MesherPro
 - Metaspline
@@ -20,8 +21,9 @@ Sources were recovered from the C4D plugins development project and compared wit
 Run host-independent tests with Python 3.11:
 
     python -m unittest discover -s tests -p "test_*.py"
+    python -m unittest discover -s AssetCollect/tests -p "test_core.py"
     python -m unittest discover -s SplineExtrude/tests -p "test_*.py"
     python -m unittest discover -s SplineTensor/tests -p "test_*.py"
     python -m unittest discover -s SmartSmooth/tests -p "test_*.py"
 
-Cinema 4D integration checks require the host runtime; see the individual test scripts and SplineTensor/TESTING.md.
+Cinema 4D integration checks require the host runtime; see the individual test scripts and SplineTensor/TESTING.md. AssetCollect's host suite is `AssetCollect/tests/test_scene_host.py`, run with `c4dpy.exe`.

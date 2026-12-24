@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <mask id="collect-cutout">
+      <rect width="512" height="512" fill="#fff"/>
+      <rect x="234" y="204" width="44" height="126" rx="22" fill="#000"/>
+      <path d="M180 292h152L256 382z" fill="#000"/>
+    </mask>
+  </defs>
+  <g fill="#0198FC" mask="url(#collect-cutout)">
+    <rect x="56" y="112" width="192" height="116" rx="28"/>
+    <path d="M210 124h70l46 60H210z"/>
+    <rect x="56" y="168" width="400" height="280" rx="40"/>
+  </g>
+</svg>
