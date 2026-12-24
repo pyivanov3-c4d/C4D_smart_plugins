@@ -1,4 +1,4 @@
-# SmartSmooth 1.1.0
+# SmartSmooth 1.2.0
 
 Phong-driven subdivision generator for Cinema 4D 2026.2 or newer. Tested in 2026.3.4 on Windows.
 
@@ -29,13 +29,21 @@ SmartSmooth reads the evaluated input's Phong information, turns angle-based and
 
 Angle thresholds are evaluated on the original input, once per rebuild, rather than reapplied to each subdivision level. **Use Edge Breaks** controls explicit breaks independently of the angle threshold. Changes to Phong settings and break selections invalidate the generator cache.
 
-The native evaluator preserves its supported UV and material/selection remapping. N-gons follow native OpenSubdiv triangulation behavior. Inputs with degenerate or non-manifold topology should be cleaned first. Non-polygon objects in an evaluated hierarchy are handled by Cinema 4D's normal hierarchy conversion.
+The native evaluator preserves its supported UV and selection remapping. N-gons follow native OpenSubdiv triangulation behavior. Inputs with degenerate or non-manifold topology should be cleaned first. Non-polygon objects in an evaluated hierarchy are handled by Cinema 4D's normal hierarchy conversion.
+
+## Materials and UVs
+
+Every material tag on the evaluated input is kept on the generated mesh and rebound to the **same material object** in the scene. This also covers several tags sharing a material, repeated selection restrictions and tags without a restriction. SmartSmooth does not create duplicate materials. The native subdivision runs in a private document; Cinema 4D discards that document's temporary material copies, which previously left every output material link null.
+
+All UVW sets are preserved as well. Cinema 4D's native subdivision and crease bevel interpolate their coordinates onto the new polygons; this includes bevel-created rim polygons. Material tags and UVW tags are verified on the actual `ex_3.c4d` mesh and on a two-UV-set fixture with shared material restrictions.
+
+The original polygon selections remain on the mesh with the same names. Bevel-created rim polygons are new geometry and follow Cinema 4D's native bevel behaviour: they are not automatically inserted into existing polygon selections. UV coordinates on those rim polygons are still preserved and interpolated.
 
 ## Installation
 
 Copy the complete `SmartSmooth` folder into your Cinema 4D preferences `plugins` folder and restart Cinema 4D. On this workstation:
 
-`C:/Users/Pavel/AppData/Roaming/Maxon/Maxon Cinema 4D 2026_1ABCDC12/plugins/SmartSmooth`
+`C:/Users/Pavel/AppData/Roaming/Maxon/Maxon Cinema 4D 2027_C7F976AA/plugins/SmartSmooth`
 
 No external runtime packages are required by the plugin. Local development IDs: generator `1070000`, progress handler `1070001`. Obtain official Maxon IDs before public redistribution.
 
@@ -43,7 +51,7 @@ Calculations show progress in the bottom-left status bar: measurable progress wh
 
 ## Validation
 
-`tests/host_check.py` runs in `c4dpy` with this plugin in `g_additionalModulePath`. It uses detached documents and does not modify open scenes. It checks registration/resources, the curved-crease cubic mask, inherited sharp edges, angle thresholds, Phong invalidation, ignored input weights, iteration counts, viewport/render equivalence, primitives/UVs, cancellation, and an actual Standard render.
+`tests/host_check.py` runs in `c4dpy` with this plugin in `g_additionalModulePath`. It uses detached documents and does not modify open scenes. It checks registration/resources, the curved-crease cubic mask, inherited sharp edges, angle thresholds, Phong invalidation, ignored input weights, iteration counts, viewport/render equivalence, primitives/UVs, multiple materials and UV sets through subdivision and bevel, cancellation, and an actual Standard render. Set `SMARTSMOOTH_FIXTURE` to a copy of the actual `ex_3.c4d` scene to include its `smartBoolean` mesh (six material tags, shared restrictions, one UVW set) in the regression run.
 
 `python -m unittest discover -s SmartSmooth/tests -p "test_*.py"` checks main-thread status handling, coalescing, cache/idle behavior and cancellation. `tests/build_icon.py` reproduces the icon using Pillow and aggdraw (development-only dependencies).
 

@@ -2,6 +2,7 @@
 import c4d
 import math
 import json
+import os
 import traceback
 from pathlib import Path
 
@@ -14,6 +15,12 @@ def mesh_of(root):
         if root.CheckType(c4d.Opolygon): return root
         found = mesh_of(root.GetDown())
         if found: return found
+        root = root.GetNext()
+
+def walk(root):
+    while root:
+        yield root
+        yield from walk(root.GetDown())
         root = root.GetNext()
 
 def ring():
@@ -39,6 +46,50 @@ def scene(mesh):
     o=c4d.BaseObject(1070000);assert o is not None,'Plugin registration'
     d.InsertObject(o);mesh.InsertUnder(o)
     return d,o
+
+def material_signature(mesh):
+    return [(t.GetName(),str(t[c4d.TEXTURETAG_RESTRICTION]),t[c4d.TEXTURETAG_MATERIAL])
+            for t in mesh.GetTags() if t.CheckType(c4d.Ttexture)]
+
+def textured_fixture(doc):
+    """Multiple materials, restrictions, polygon selections and two UV sets."""
+    mats=[]
+    for name,color in (('Base',c4d.Vector(0.3,0.3,0.3)),('Warm',c4d.Vector(1,0.2,0.1)),
+                       ('Cool',c4d.Vector(0.1,0.4,1))):
+        mat=c4d.BaseMaterial(c4d.Mmaterial);mat.SetName(name)
+        mat[c4d.MATERIAL_COLOR_COLOR]=color;doc.InsertMaterial(mat);mats.append(mat)
+    m=c4d.PolygonObject(9,4);m.SetName('MaterialUvGrid')
+    m.SetAllPoints([c4d.Vector(x,y,0.1*x*y) for y in range(3) for x in range(3)])
+    for j in range(2):
+        for i in range(2):
+            k=j*2+i
+            m.SetPolygon(k,c4d.CPolygon(j*3+i,j*3+i+1,(j+1)*3+i+1,(j+1)*3+i))
+    m.Message(c4d.MSG_UPDATE)
+    p=m.MakeTag(c4d.Tphong);p[c4d.PHONGTAG_PHONG_ANGLELIMIT]=True;p[c4d.PHONGTAG_PHONG_ANGLE]=math.pi
+    warm=c4d.SelectionTag(c4d.Tpolygonselection);warm.SetName('WarmFaces')
+    cool=c4d.SelectionTag(c4d.Tpolygonselection);cool.SetName('CoolFaces')
+    for i in (0,3):warm.GetBaseSelect().Select(i)
+    for i in (1,2):cool.GetBaseSelect().Select(i)
+    m.InsertTag(warm);m.InsertTag(cool)
+    # The duplicate WarmFaces binding mirrors repeated material tags in the
+    # real ex_3 mesh; restoration must match them in order, not by name alone.
+    for mat,restriction in ((mats[0],''),(mats[1],'WarmFaces'),
+                            (mats[2],'CoolFaces'),(mats[1],'WarmFaces')):
+        tag=c4d.TextureTag();tag.SetName('Tex '+mat.GetName())
+        tag[c4d.TEXTURETAG_MATERIAL]=mat;tag[c4d.TEXTURETAG_RESTRICTION]=restriction
+        tag[c4d.TEXTURETAG_PROJECTION]=c4d.TEXTURETAG_PROJECTION_UVW;m.InsertTag(tag)
+    uv=c4d.UVWTag(4);uv.SetName('UV-Main')
+    cells=((0,0,1,1),(1,0,2,1),(0,1,1,2),(1,1,2,2))
+    for k,(x0,y0,x1,y1) in enumerate(cells):
+        def at(x,y):return c4d.Vector(0.1+0.3*x,0.2+0.25*y,0.0)
+        uv.SetSlow(k,at(x0,y0),at(x1,y0),at(x1,y1),at(x0,y1))
+    m.InsertTag(uv)
+    uv2=c4d.UVWTag(4);uv2.SetName('UV-Detail')
+    for k in range(4):
+        uv2.SetSlow(k,c4d.Vector(0.01,0.02,0),c4d.Vector(0.31,0.02,0),
+                    c4d.Vector(0.31,0.27,0),c4d.Vector(0.01,0.27,0))
+    m.InsertTag(uv2)
+    return m,mats
 
 def evaluate(d,o,build=c4d.BUILDFLAGS_NONE):
     d.ExecutePasses(None,True,True,True,build)
@@ -113,6 +164,80 @@ try:
     assert out.GetTag(c4d.Tuvw) is not None
     assert all(max(abs(p.x),abs(p.y),abs(p.z))>=99.99 for p in out.GetAllPoints())
     report['checks'].append('primitive conversion, sharp cube at 40 degrees, UV preservation')
+    # Material links, duplicate restrictions and multiple UV sets must all
+    # survive the native subdivision. The temporary document used by
+    # Current State To Object otherwise leaves every material pointer null.
+    dtex=c4d.documents.BaseDocument();docs.append(dtex)
+    textured,textured_mats=textured_fixture(dtex)
+    expected_materials=material_signature(textured)
+    expected_uv_names=sorted(t.GetName() for t in textured.GetTags() if t.CheckType(c4d.Tuvw))
+    detail_before=next(t for t in textured.GetTags()
+                       if t.CheckType(c4d.Tuvw) and t.GetName()=='UV-Detail')
+    def uv_xy(tag):
+        values=[tag.GetSlow(i)[k] for i in range(tag.GetDataCount()) for k in 'abcd']
+        return (min(v.x for v in values),max(v.x for v in values),
+                min(v.y for v in values),max(v.y for v in values))
+    detail_extents=uv_xy(detail_before)
+    tg=c4d.BaseObject(1070000);dtex.InsertObject(tg);textured.InsertUnder(tg)
+    tg[1000]=1;tg[1001]=0.0
+    dtex.ExecutePasses(None,True,True,True,c4d.BUILDFLAGS_NONE)
+    tout=mesh_of(tg.GetCache())
+    plain_polygon_count=tout.GetPolygonCount()
+    actual_materials=material_signature(tout)
+    assert len(actual_materials)==len(expected_materials)==4
+    for got,want in zip(actual_materials,expected_materials):
+        assert got[0]==want[0] and got[1]==want[1],(got,want)
+        assert got[2] is not None and got[2]==want[2],'Material link was not restored'
+    actual_uv_tags=sorted((t for t in tout.GetTags() if t.CheckType(c4d.Tuvw)),
+                          key=lambda t:t.GetName())
+    assert [t.GetName() for t in actual_uv_tags]==expected_uv_names
+    assert all(t.GetDataCount()==tout.GetPolygonCount() for t in actual_uv_tags)
+    detail_after=next(t for t in actual_uv_tags if t.GetName()=='UV-Detail')
+    assert all(abs(a-b)<1e-6 for a,b in zip(uv_xy(detail_after),detail_extents))
+    report['checks'].append('all material links (including duplicate restrictions) and both UV sets survive subdivision')
+    # The same links and UV data counts must survive the crease bevel path.
+    tp=textured.GetTag(c4d.Tphong)
+    tp[c4d.PHONGTAG_PHONG_ANGLE]=math.radians(1)
+    textured.Message(c4d.MSG_UPDATE);textured.SetDirty(c4d.DIRTYFLAGS_DATA)
+    tg[1001]=0.02
+    trimmed=evaluate(dtex,tg)
+    assert trimmed.GetPolygonCount()>plain_polygon_count,'Bevel did not run on curved grid'
+    trimmed_materials=material_signature(trimmed)
+    assert len(trimmed_materials)==len(expected_materials)
+    assert all(got[0]==want[0] and got[1]==want[1] and got[2] is not None and got[2]==want[2]
+               for got,want in zip(trimmed_materials,expected_materials))
+    assert sorted(t.GetName() for t in trimmed.GetTags() if t.CheckType(c4d.Tuvw))==expected_uv_names
+    assert all(t.GetDataCount()==trimmed.GetPolygonCount()
+               for t in trimmed.GetTags() if t.CheckType(c4d.Tuvw))
+    report['checks'].append('all material links and both UV sets survive subdivision plus crease bevel')
+    # Optional regression on the actual scene that exposed the bug.
+    fixture=os.environ.get('SMARTSMOOTH_FIXTURE')
+    if fixture and Path(fixture).is_file():
+        fdoc=c4d.documents.LoadDocument(fixture,
+            c4d.SCENEFILTER_OBJECTS|c4d.SCENEFILTER_MATERIALS,None)
+        assert fdoc is not None,'Could not load actual fixture'
+        docs.append(fdoc)
+        wanted_name=os.environ.get('SMARTSMOOTH_FIXTURE_OBJECT','smartBoolean')
+        source_mesh=next(n for n in walk(fdoc.GetFirstObject())
+                         if n.CheckType(c4d.Opolygon) and n.GetName()==wanted_name)
+        fm=source_mesh.GetClone()
+        fixture_materials=material_signature(fm)
+        fixture_uv_count=fm.GetPolygonCount()
+        fg=c4d.BaseObject(1070000);fdoc.InsertObject(fg);fm.InsertUnder(fg)
+        fg[1000]=1;fg[1001]=0.0
+        fdoc.ExecutePasses(None,True,True,True,c4d.BUILDFLAGS_NONE)
+        fout=mesh_of(fg.GetCache())
+        assert fout.GetPolygonCount()>fixture_uv_count
+        fixture_out=material_signature(fout)
+        assert len(fixture_out)==len(fixture_materials)
+        assert all(got[0]==want[0] and got[1]==want[1] and got[2] is not None and got[2]==want[2]
+                   for got,want in zip(fixture_out,fixture_materials)),'Actual fixture material links lost'
+        fuv=[t for t in fout.GetTags() if t.CheckType(c4d.Tuvw)]
+        assert fuv and all(t.GetDataCount()==fout.GetPolygonCount() for t in fuv)
+        report['actual_fixture']={'file':Path(fixture).name,'source_polygons':fixture_uv_count,
+            'evaluated_polygons':fout.GetPolygonCount(),'material_tags':len(fixture_out),
+            'uvw_tags':len(fuv)}
+        report['checks'].append('actual ex_3 fixture: all material links, restrictions and UVW data survive subdivision')
     # Force cancellation during calculation, then ensure the next pass recovers.
     original_check=progress.Progress.check
     cancelled=[False]

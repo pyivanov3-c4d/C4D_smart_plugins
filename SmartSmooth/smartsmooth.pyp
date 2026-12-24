@@ -1,4 +1,4 @@
-"""SmartSmooth 1.1.0: Phong-driven subdivision and connected crease bevel."""
+"""SmartSmooth 1.2.0: Phong-driven subdivision and connected crease bevel."""
 import math
 import os
 import sys
@@ -22,6 +22,48 @@ def walk(root):
         yield root
         yield from walk(root.GetDown())
         root = root.GetNext()
+
+
+def material_bindings(root):
+    """Remember the doc materials behind every material tag on the input clone."""
+    bindings = []
+    for node in walk(root):
+        if not node.CheckType(c4d.Opolygon):
+            continue
+        for tag in node.GetTags():
+            if tag.CheckType(c4d.Ttexture):
+                bindings.append((tag.GetName(),
+                    str(tag[c4d.TEXTURETAG_RESTRICTION]),
+                    tag[c4d.TEXTURETAG_MATERIAL]))
+    return bindings
+
+
+def restore_material_bindings(root, bindings):
+    """Reconnect material tags after the private temporary document is killed.
+
+    Current State To Object duplicates the referenced materials into the
+    private document.  Cinema 4D destroys those copies (and the material links
+    in the returned tags) when that document is killed.  Native subdivision
+    keeps the tags themselves, their order and their restriction names, so
+    map them back to the materials from the evaluated input clone.
+    """
+    if not bindings:
+        return
+    buckets = {}
+    for binding in bindings:
+        buckets.setdefault(binding[:2], []).append(binding[2])
+    output_tags = []
+    for node in walk(root):
+        if node.CheckType(c4d.Opolygon):
+            output_tags.extend(tag for tag in node.GetTags()
+                if tag.CheckType(c4d.Ttexture))
+    for tag in output_tags:
+        key = (tag.GetName(), str(tag[c4d.TEXTURETAG_RESTRICTION]))
+        candidates = buckets.get(key)
+        if candidates:
+            material = candidates.pop(0)
+            if material is not None:
+                tag[c4d.TEXTURETAG_MATERIAL] = material
 
 
 def prepare(mesh, job):
@@ -209,10 +251,12 @@ class SmartSmooth(plugins.ObjectData):
                 job = progress.Progress(c4d.threading.GeGetCurrentThread())
             job.stage('Reading input')
             iterations = max(0, min(6, int(op[ITERATIONS])))
+            bindings = material_bindings(clone['clone'])
             result = subdivide(clone['clone'], iterations, job)
             result = bevel_creases(result, max(0.0, float(op[WIDTH])),
                 max(0, min(64, int(op[BEVEL_SUB]))),
                 max(-1.0, min(1.0, float(op[ROUNDNESS]))), job, iterations == 0)
+            restore_material_bindings(result, bindings)
             result.SetName('SmartSmooth')
             return result
         except progress.Cancelled:
